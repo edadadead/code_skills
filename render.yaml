@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: web-dev-docs-mcp
+    runtime: python
+    plan: starter # Use free to test, or starter ($7/mo) to avoid 15-minute idle spin-downs
+    buildCommand: pip install -r requirements.txt
+    startCommand: python docs_mcp.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: MCP_API_TOKEN
+        generateValue: true
