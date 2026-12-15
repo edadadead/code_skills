@@ -60,33 +60,50 @@ async def fetch_doc_page(url: str, max_chars: int = 8000) -> str:
     return text[:max_chars]
 
 
-# --- Built-in Dummy OAuth Endpoints (Free & Zero-Config) ---
+def _public_base_url(request) -> str:
+    base = str(request.base_url).rstrip("/")
+    if base.startswith("http://") and "localhost" not in base and "127.0.0.1" not in base:
+        base = "https://" + base[len("http://"):]
+    return base
+
 
 async def health(_request):
     return JSONResponse({"status": "ok"})
 
 
+async def protected_resource_metadata(request):
+    base = _public_base_url(request)
+    return JSONResponse({
+        "resource": f"{base}/mcp",
+        "authorization_servers": [base],
+        "scopes_supported": ["mcp"],
+    })
+
+
 async def oauth_metadata(request):
-    """Auto-discovery metadata so Gemini finds /authorize and /token automatically."""
-    base = str(request.base_url).rstrip("/")
-    # Render terminates SSL at the proxy, so force https for public URLs
-    if base.startswith("http://") and "localhost" not in base and "127.0.0.1" not in base:
-        base = "https://" + base[len("http://"):]
+    base = _public_base_url(request)
     return JSONResponse({
         "issuer": base,
         "authorization_endpoint": f"{base}/authorize",
         "token_endpoint": f"{base}/token",
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "code_challenge_methods_supported": ["S256", "plain"],
+        "token_endpoint_auth_methods_supported": [
+            "client_secret_post",
+            "client_secret_basic",
+            "none",
+        ],
     })
 
 
 async def authorize(request):
-    """Immediately redirects back to Gemini with a valid authorization code."""
     redirect_uri = request.query_params.get("redirect_uri", "")
     state = request.query_params.get("state", "")
     code = f"code_{secrets.token_hex(8)}"
+
+    if not redirect_uri:
+        return JSONResponse({"code": code, "state": state})
 
     parsed = urlparse(redirect_uri)
     params = parse_qs(parsed.query)
@@ -94,13 +111,11 @@ async def authorize(request):
     if state:
         params["state"] = [state]
 
-    new_query = urlencode(params, doseq=True)
-    target = urlunparse(parsed._replace(query=new_query))
+    target = urlunparse(parsed._replace(query=urlencode(params, doseq=True)))
     return RedirectResponse(url=target, status_code=302)
 
 
 async def token(_request):
-    """Issues an access_token and refresh_token for any Client ID / Secret."""
     return JSONResponse({
         "access_token": f"access_{secrets.token_hex(16)}",
         "token_type": "Bearer",
@@ -127,8 +142,12 @@ async def lifespan(_app: Starlette):
 app = Starlette(
     routes=[
         Route("/health", health),
+        Route("/.well-known/oauth-protected-resource", protected_resource_metadata),
+        Route("/.well-known/oauth-protected-resource/{path:path}", protected_resource_metadata),
         Route("/.well-known/oauth-authorization-server", oauth_metadata),
-        Route("/authorize", authorize, methods=["GET"]),
+        Route("/.well-known/oauth-authorization-server/{path:path}", oauth_metadata),
+        Route("/.well-known/openid-configuration", oauth_metadata),
+        Route("/authorize", authorize, methods=["GET", "POST"]),
         Route("/token", token, methods=["POST"]),
         Mount("/mcp", app=http_app),
     ],
