@@ -19,7 +19,6 @@ ALLOWED_HOSTS = {
     "freecodecamp.org",
 }
 
-API_TOKEN = os.environ.get("MCP_API_TOKEN", "")
 RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")
 
 allowed_hosts = ["localhost:*", "127.0.0.1:*"]
@@ -64,7 +63,6 @@ async def health(_request):
     return JSONResponse({"status": "ok"})
 
 
-# 1. Build the MCP HTTP app first so `mcp.session_manager` is initialized.
 http_app = mcp.streamable_http_app(
     streamable_http_path="/",
     transport_security=TransportSecuritySettings(
@@ -74,44 +72,19 @@ http_app = mcp.streamable_http_app(
 )
 
 
-# 2. Run `mcp.session_manager.run()` inside the host app's lifespan.
 @contextlib.asynccontextmanager
 async def lifespan(_app: Starlette):
     async with mcp.session_manager.run():
         yield
 
 
-starlette_app = Starlette(
+app = Starlette(
     routes=[
         Route("/health", health),
         Mount("/mcp", app=http_app),
     ],
     lifespan=lifespan,
 )
-
-
-class BearerAuthASGI:
-    def __init__(self, asgi_app):
-        self.asgi_app = asgi_app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            path = scope.get("path", "")
-            if path != "/health":
-                if not API_TOKEN:
-                    res = JSONResponse({"error": "MCP_API_TOKEN not configured"}, status_code=500)
-                    await res(scope, receive, send)
-                    return
-                headers = dict(scope.get("headers", []))
-                auth = headers.get(b"authorization", b"").decode("latin-1")
-                if auth != f"Bearer {API_TOKEN}":
-                    res = JSONResponse({"error": "Unauthorized"}, status_code=401)
-                    await res(scope, receive, send)
-                    return
-        await self.asgi_app(scope, receive, send)
-
-
-app = BearerAuthASGI(starlette_app)
 
 
 if __name__ == "__main__":
