@@ -1,10 +1,10 @@
-import contextlib
 import os
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
@@ -20,8 +20,19 @@ ALLOWED_HOSTS = {
 }
 
 API_TOKEN = os.environ.get("MCP_API_TOKEN", "")
+RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")
 
-mcp = FastMCP("web-dev-docs", stateless_http=True)
+allowed_hosts = ["localhost:*", "127.0.0.1:*"]
+if RENDER_EXTERNAL_HOSTNAME:
+    allowed_hosts.append(RENDER_EXTERNAL_HOSTNAME)
+
+mcp = MCPServer(
+    "web-dev-docs",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+    ),
+)
 
 
 def _is_allowed_url(url: str) -> bool:
@@ -71,18 +82,14 @@ async def health(_request):
     return JSONResponse({"status": "ok"})
 
 
-@contextlib.asynccontextmanager
-async def lifespan(_app: Starlette):
-    async with mcp.session_manager.run():
-        yield
-
+http_app = mcp.streamable_http_app()
 
 app = Starlette(
     routes=[
         Route("/health", health),
-        Mount("/", app=mcp.streamable_http_app()),
+        Mount("/", app=http_app),
     ],
-    lifespan=lifespan,
+    lifespan=http_app.router.lifespan_context,
 )
 app.add_middleware(BearerAuthMiddleware)
 
