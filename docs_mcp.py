@@ -1,3 +1,4 @@
+import contextlib
 import os
 from urllib.parse import urlparse
 
@@ -6,7 +7,6 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 import uvicorn
@@ -26,13 +26,7 @@ allowed_hosts = ["localhost:*", "127.0.0.1:*"]
 if RENDER_EXTERNAL_HOSTNAME:
     allowed_hosts.append(RENDER_EXTERNAL_HOSTNAME)
 
-mcp = MCPServer(
-    "web-dev-docs",
-    transport_security=TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=allowed_hosts,
-    ),
-)
+mcp = MCPServer("web-dev-docs")
 
 
 def _is_allowed_url(url: str) -> bool:
@@ -66,32 +60,58 @@ async def fetch_doc_page(url: str, max_chars: int = 8000) -> str:
     return text[:max_chars]
 
 
-class BearerAuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
-        if request.url.path == "/health":
-            return await call_next(request)
-        if not API_TOKEN:
-            return JSONResponse({"error": "MCP_API_TOKEN not configured"}, status_code=500)
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header != f"Bearer {API_TOKEN}":
-            return JSONResponse({"error": "Unauthorized"}, status_code=401)
-        return await call_next(request)
-
-
 async def health(_request):
     return JSONResponse({"status": "ok"})
 
 
-http_app = mcp.streamable_http_app()
+# 1. Build the MCP HTTP app first so `mcp.session_manager` is initialized.
+http_app = mcp.streamable_http_app(
+    streamable_http_path="/",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+    ),
+)
 
-app = Starlette(
+
+# 2. Run `mcp.session_manager.run()` inside the host app's lifespan.
+@contextlib.asynccontextmanager
+async def lifespan(_app: Starlette):
+    async with mcp.session_manager.run():
+        yield
+
+
+starlette_app = Starlette(
     routes=[
         Route("/health", health),
-        Mount("/", app=http_app),
+        Mount("/mcp", app=http_app),
     ],
-    lifespan=http_app.router.lifespan_context,
+    lifespan=lifespan,
 )
-app.add_middleware(BearerAuthMiddleware)
+
+
+class BearerAuthASGI:
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if path != "/health":
+                if not API_TOKEN:
+                    res = JSONResponse({"error": "MCP_API_TOKEN not configured"}, status_code=500)
+                    await res(scope, receive, send)
+                    return
+                headers = dict(scope.get("headers", []))
+                auth = headers.get(b"authorization", b"").decode("latin-1")
+                if auth != f"Bearer {API_TOKEN}":
+                    res = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                    await res(scope, receive, send)
+                    return
+        await self.asgi_app(scope, receive, send)
+
+
+app = BearerAuthASGI(starlette_app)
 
 
 if __name__ == "__main__":
