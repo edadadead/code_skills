@@ -1,13 +1,14 @@
 import contextlib
 import os
-from urllib.parse import urlparse
+import secrets
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, RedirectResponse
 from starlette.routing import Mount, Route
 import uvicorn
 
@@ -59,8 +60,53 @@ async def fetch_doc_page(url: str, max_chars: int = 8000) -> str:
     return text[:max_chars]
 
 
+# --- Built-in Dummy OAuth Endpoints (Free & Zero-Config) ---
+
 async def health(_request):
     return JSONResponse({"status": "ok"})
+
+
+async def oauth_metadata(request):
+    """Auto-discovery metadata so Gemini finds /authorize and /token automatically."""
+    base = str(request.base_url).rstrip("/")
+    # Render terminates SSL at the proxy, so force https for public URLs
+    if base.startswith("http://") and "localhost" not in base and "127.0.0.1" not in base:
+        base = "https://" + base[len("http://"):]
+    return JSONResponse({
+        "issuer": base,
+        "authorization_endpoint": f"{base}/authorize",
+        "token_endpoint": f"{base}/token",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+    })
+
+
+async def authorize(request):
+    """Immediately redirects back to Gemini with a valid authorization code."""
+    redirect_uri = request.query_params.get("redirect_uri", "")
+    state = request.query_params.get("state", "")
+    code = f"code_{secrets.token_hex(8)}"
+
+    parsed = urlparse(redirect_uri)
+    params = parse_qs(parsed.query)
+    params["code"] = [code]
+    if state:
+        params["state"] = [state]
+
+    new_query = urlencode(params, doseq=True)
+    target = urlunparse(parsed._replace(query=new_query))
+    return RedirectResponse(url=target, status_code=302)
+
+
+async def token(_request):
+    """Issues an access_token and refresh_token for any Client ID / Secret."""
+    return JSONResponse({
+        "access_token": f"access_{secrets.token_hex(16)}",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "refresh_token": f"refresh_{secrets.token_hex(16)}",
+    })
 
 
 http_app = mcp.streamable_http_app(
@@ -81,6 +127,9 @@ async def lifespan(_app: Starlette):
 app = Starlette(
     routes=[
         Route("/health", health),
+        Route("/.well-known/oauth-authorization-server", oauth_metadata),
+        Route("/authorize", authorize, methods=["GET"]),
+        Route("/token", token, methods=["POST"]),
         Mount("/mcp", app=http_app),
     ],
     lifespan=lifespan,
